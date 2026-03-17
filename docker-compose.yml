@@ -1,0 +1,174 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: whale-trader-db
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-whale_trader}
+      POSTGRES_USER: ${POSTGRES_USER:-whale_trader}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - whale-trader-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-whale_trader}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Android Emulator (for Whale Signals app)
+  android-emulator:
+    image: budtmo/docker-android:emulator_11.0
+    container_name: whale-android-emulator
+    privileged: true
+    environment:
+      - EMULATOR_DEVICE=Samsung Galaxy S10
+      - WEB_VNC=true
+      - APPIUM=true
+    ports:
+      - "6080:6080"  # noVNC web interface
+      - "5554:5554"  # ADB
+      - "5555:5555"  # ADB
+    networks:
+      - whale-trader-net
+    restart: unless-stopped
+    volumes:
+      - android_data:/root/.android
+
+  # OCR Service (Python)
+  ocr-service:
+    build:
+      context: ./ocr-service
+      dockerfile: Dockerfile
+    container_name: whale-ocr-service
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_DB=${POSTGRES_DB:-whale_trader}
+      - POSTGRES_USER=${POSTGRES_USER:-whale_trader}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+      - ADB_HOST=android-emulator
+      - ADB_PORT=5555
+      - SCREENSHOT_INTERVAL=${SCREENSHOT_INTERVAL:-30}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      android-emulator:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    networks:
+      - whale-trader-net
+    volumes:
+      - ./ocr-service/src:/app/src
+      - ocr_screenshots:/app/screenshots
+    restart: unless-stopped
+
+  # Trading Bot (Node.js/TypeScript)
+  trading-bot:
+    build:
+      context: ./trading-bot
+      dockerfile: Dockerfile
+    container_name: whale-trading-bot
+    environment:
+      - NODE_ENV=${NODE_ENV:-production}
+      - POSTGRES_HOST=postgres
+      - POSTGRES_DB=${POSTGRES_DB:-whale_trader}
+      - POSTGRES_USER=${POSTGRES_USER:-whale_trader}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-changeme}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - EXCHANGE_API_KEY=${EXCHANGE_API_KEY}
+      - EXCHANGE_API_SECRET=${EXCHANGE_API_SECRET}
+      - EXCHANGE_NAME=${EXCHANGE_NAME:-binance}
+      - PAPER_TRADING=${PAPER_TRADING:-true}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      - MAX_POSITION_SIZE=${MAX_POSITION_SIZE:-100}
+      - RISK_PERCENTAGE=${RISK_PERCENTAGE:-2}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - whale-trader-net
+    volumes:
+      - ./trading-bot/src:/app/src
+    restart: unless-stopped
+
+  # Redis (for pub/sub between services)
+  redis:
+    image: redis:7-alpine
+    container_name: whale-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - whale-trader-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+  # Prometheus (metrics collection)
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: whale-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    networks:
+      - whale-trader-net
+    restart: unless-stopped
+
+  # Grafana (monitoring dashboards)
+  grafana:
+    image: grafana/grafana:latest
+    container_name: whale-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+      - grafana_data:/var/lib/grafana
+    networks:
+      - whale-trader-net
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  android_data:
+  ocr_screenshots:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  whale-trader-net:
+    driver: bridge
